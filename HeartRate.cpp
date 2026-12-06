@@ -1,31 +1,30 @@
 #include "HeartRate.h"            //class declaration
 #include <math.h>                 //library for sqrtf and fabsf
-#include <stdlib.h>               //library for abs
 
 //limits used to decide if the sensor is on the skin and if there is a pulse
 static const float CONTACT_LEVEL = 5000.0f;       //minimum IR level to consider the sensor in contact with the skin, uncovered is ~1000
-static const float MIN_AMPLITUDE = 30.0f;         //minimum amplitude of the pulse signal, uncovered noise is ~11
+static const float MIN_AMPLITUDE = 12.0f;         //minimum amplitude of the averaged pulse signal, with no pulse it measured up to 5.8 at 40 mA
 
-//settings used to search for the period of the pulse signal
-static const int WINDOW = 200;                   //number of samples used for the correlation, 2 s
-static const int MIN_LAG = 40;                    //minimum period used to calculate the heart rate, 0.40 s = 150 bpm
-static const int MAX_LAG = 150;                   //maximum period used to calculate the heart rate, 1.50 s = 40 bpm
-static const float MIN_CORRELATION = 0.65f;       //how well the signal must repeat to be used
-static const float TIE_MARGIN = 0.03f;            //peaks this close count as equal, the shortest period wins
-static const int SCAN_EVERY = 100;                //search for the period once per second
+//settings used to find the beats
+static const float BEAT_LEVEL = 0.8f;             //a beat must be at least this deep, compared with the pulse size
+static const int MIN_GAP = 40;                    //at least 0.40 s between beats, 150 bpm
+static const int MAX_GAP = 150;                   //at most 1.50 s between beats, 40 bpm
+static const int MIN_GAPS = 3;                    //gaps needed before a heart rate is shown
+static const float MAX_JUMP_BPM = 10.0f;          //a gap further than this from the heart rate shown is ignored
 
-//settings used to decide if the heart rate is valid
-static const int LAG_TOLERANCE = 8;               //two scans agree if their periods are within 80 ms
-static const int HOLD_SCANS = 3;                  //keep showing the heart rate this many scans after the last good one
-static const int MEMORY_SCANS = 15;               //a heart rate this recent is used to reject sudden jumps
+//settings used to keep the heart rate on screen
+static const int32_t HOLD_SAMPLES = 1000;         //without new beats, keep the heart rate for 10 s, then mark it as not valid
 
 //start from a clean state
 HeartRate::HeartRate() {
   reset();
 }
 
-//resets the variables, used at start and when the sensor moves
+//resets the variables, used at start and when the signal clips
 void HeartRate::reset() {
+  diagnostic_reason = 0;
+  diagnostic_beat_strength = 0;
+  diagnostic_gap = 0;
 
   //set the initial value of the filters
   IR_baseline = 0;
@@ -34,107 +33,167 @@ void HeartRate::reset() {
   pulse_signal = 0;
   pulse_signal_energy = 0;
 
-  //clear the stored samples
-  for (int i = 0; i < HISTORY; i++) {
-    pulse_signal_history[i] = 0;
+  //clear the rolling average
+  for (int i = 0; i < AVERAGE_SAMPLES; i++) {
+    average_history[i] = 0;
   }
-  history_write_index = 0;
-  history_sample_count = 0;
+  average_write_index = 0;
+  averaged_pulse_signal = 0;
 
-  //clear the variables used to decide if the heart rate is valid
-  samples_since_scan = 0;
-  last_lag = 0;
-  stable_scans = 0;
-  scans_since_valid = 1000;                  //long ago: there is no recent heart rate to compare with
+  //clear the samples used to find the beats
+  for (int i = 0; i < BEAT_WINDOW; i++) {
+    beat_window[i] = 0;
+  }
+  window_write_index = 0;
+  sample_number = 0;
 
-  //clear the results
-  bpm = 0;
+  //forget the beats and clear the results
+  forget_beats();
   amplitude = 0;
-  valid = false;
   contact = false;
 }
 
+//forgets all beats and gaps, so the heart rate has to be found again
+void HeartRate::forget_beats() {
+  last_beat_sample = -1;
+  samples_since_gap = 0;
+  for (int i = 0; i < GAP_COUNT; i++) {
+    beat_gaps[i] = 0;
+  }
+  gap_write_index = 0;
+  gap_count = 0;
+  ignored_count = 0;
+  bpm = 0;
+  valid = false;
+}
+
 /*
-this function compares the last 2 s of the pulse signal with the same signal
-shifted back by lag samples, to determine how well the signal repeats.
-1.0 means a perfect repeat and 0 means there is no relation.
-the period that repeats best is then used to calculate the heart rate
+checks if the sample in the middle of the window, 0.2 s ago, was a beat.
+blood arriving makes the IR light drop, so a beat is a dip: the middle sample
+must be the lowest of the window, deep enough compared with the pulse size,
+and far enough from the previous beat. a movement spike makes the pulse size
+jump, so normal sized dips stop counting until it settles
 */
-float HeartRate::correlation(int lag) {
-
-  //sums used to calculate the correlation
-  float sum_x = 0;
-  float sum_y = 0;
-  float sum_xx = 0;
-  float sum_yy = 0;
-  float sum_xy = 0;
-
-  //newer_index starts at the newest sample, older_index at the same point lag samples earlier
-  int newer_index = history_write_index - 1;
-  if (newer_index < 0) {
-    newer_index = newer_index + HISTORY;
+bool HeartRate::find_beat() {
+  //position of the middle sample, wrapping around the end of the window
+  int middle_index = window_write_index - 1 - BEAT_HALF_WIDTH;
+  if (middle_index < 0) {
+    middle_index = middle_index + BEAT_WINDOW;
   }
-  int older_index = newer_index - lag;
-  if (older_index < 0) {
-    older_index = older_index + HISTORY;
-  }
+  const float middle_value = beat_window[middle_index];
 
-  //walk both back through the history and add up the sums
-  for (int i = 0; i < WINDOW; i++) {
-    const float newer = pulse_signal_history[newer_index];
-    const float older = pulse_signal_history[older_index];
-    sum_x = sum_x + newer;
-    sum_y = sum_y + older;
-    sum_xx = sum_xx + newer * newer;
-    sum_yy = sum_yy + older * older;
-    sum_xy = sum_xy + newer * older;
-
-    //move both one sample back, wrapping around the end of the history
-    newer_index = newer_index - 1;
-    if (newer_index < 0) {
-      newer_index = HISTORY - 1;
-    }
-    older_index = older_index - 1;
-    if (older_index < 0) {
-      older_index = HISTORY - 1;
+  //find the lowest value of the window
+  float lowest_value = beat_window[0];
+  for (int i = 1; i < BEAT_WINDOW; i++) {
+    if (beat_window[i] < lowest_value) {
+      lowest_value = beat_window[i];
     }
   }
 
-  //calculate how much each window varies
-  const float variance_x = sum_xx - sum_x * sum_x / WINDOW;
-  const float variance_y = sum_yy - sum_y * sum_y / WINDOW;
+  //the middle sample was taken BEAT_HALF_WIDTH + 1 samples ago
+  const int32_t middle_sample = sample_number - 1 - BEAT_HALF_WIDTH;
 
-  //a flat signal has nothing to compare
-  if (variance_x <= 0 || variance_y <= 0) {
-    return 0;
+  //check if it is the lowest point, deep enough, and far enough from the last beat
+  if (middle_value != lowest_value) {
+    return false;
+  }
+  if (-middle_value < BEAT_LEVEL * amplitude) {
+    return false;
+  }
+  if (last_beat_sample >= 0 && middle_sample - last_beat_sample < MIN_GAP) {
+    return false;
   }
 
-  //pearson correlation: how much both windows vary together, relative to how much each one varies
-  return (sum_xy - sum_x * sum_y / WINDOW) / sqrtf(variance_x * variance_y);
+  //strength of this beat, sent to the phone for troubleshooting
+  diagnostic_beat_strength = -middle_value / amplitude;
+
+  //keep the gap to the previous beat if it is in the 40 to 150 bpm range
+  if (last_beat_sample >= 0 && middle_sample - last_beat_sample <= MAX_GAP) {
+    const int gap = middle_sample - last_beat_sample;
+    diagnostic_gap = gap;
+    const float gap_bpm = 6000.0f / gap;     //heart rate this one gap would mean
+
+    //while a heart rate is shown, a gap more than 10 bpm away from it is noise or movement
+    if (valid && fabsf(gap_bpm - bpm) > MAX_JUMP_BPM) {
+
+      //count the ignored gaps in a row that agree with each other
+      if (ignored_count > 0 && fabsf(gap_bpm - 6000.0f / ignored_gaps[ignored_count - 1]) <= MAX_JUMP_BPM) {
+        ignored_gaps[ignored_count] = gap;
+        ignored_count = ignored_count + 1;
+      } else {
+        ignored_gaps[0] = gap;               //a gap that does not agree starts a new count
+        ignored_count = 1;
+      }
+
+      //if enough ignored gaps agree, the heart rate really changed: start again from them
+      if (ignored_count >= CHANGE_GAPS) {
+        gap_write_index = 0;
+        gap_count = 0;
+        for (int i = 0; i < CHANGE_GAPS; i++) {
+          store_gap(ignored_gaps[i]);
+        }
+        ignored_count = 0;
+      }
+    } else {
+      store_gap(gap);
+      ignored_count = 0;                     //a gap close to the heart rate ends any run of ignored gaps
+    }
+  }
+  last_beat_sample = middle_sample;          //stores the beat to measure the next gap from
+  return true;
+}
+
+//adds one gap to the gaps used for the median, replacing the oldest
+void HeartRate::store_gap(int gap) {
+  beat_gaps[gap_write_index] = gap;
+  gap_write_index = (gap_write_index + 1) % GAP_COUNT;
+  if (gap_count < GAP_COUNT) {
+    gap_count = gap_count + 1;
+  }
+  samples_since_gap = 0;                     //a new gap was added: the heart rate is fresh again
+}
+
+/*
+median of the stored gaps: the gaps are sorted and the middle one is taken,
+so one gap that is much too short or too long does not move the heart rate
+*/
+float HeartRate::median_gap() {
+  int sorted_gaps[GAP_COUNT];
+  for (int i = 0; i < gap_count; i++) {
+    sorted_gaps[i] = beat_gaps[i];
+  }
+
+  //sort the gaps from shortest to longest, one swap at a time
+  for (int i = 0; i < gap_count; i++) {
+    for (int j = i + 1; j < gap_count; j++) {
+      if (sorted_gaps[j] < sorted_gaps[i]) {
+        const int swap = sorted_gaps[i];
+        sorted_gaps[i] = sorted_gaps[j];
+        sorted_gaps[j] = swap;
+      }
+    }
+  }
+  return sorted_gaps[gap_count / 2];
 }
 
 /*
 processes one IR sample:
-filters it, stores it, checks if the sensor is on the skin and if there is a pulse,
-and once per second searches for the period where the signal repeats best,
-then calculates the heart rate from that period
+filters it, checks if the sensor is on the skin and if there is a pulse,
+looks for a beat, and calculates the heart rate from the median gap between beats.
+while the wrist is moving no beats are counted and the last heart rate is held
 */
-void HeartRate::update(uint32_t ir) {
+void HeartRate::update(uint32_t ir,
+                       bool wrist_moving) {
 
   //if the sample is empty or the sensor is saturated, start over
   if (ir == 0 || ir >= 0x3FFF0) {
     reset();
-    return;
-  }
-
-  //a big jump in the baseline means the sensor moved, start over
-  if (history_sample_count >= 200 && fabsf((float)ir - IR_baseline) > 0.35f * IR_baseline) {
-    reset();
+    diagnostic_reason = 3;
     return;
   }
 
   //on the first sample, set the baseline to the reading so the filter does not start from 0
-  if (history_sample_count == 0) {
+  if (sample_number == 0) {
     IR_baseline = ir;
   }
 
@@ -151,114 +210,85 @@ void HeartRate::update(uint32_t ir) {
   //smooth the signal by using part of the previous value and part of the new reading
   pulse_signal = pulse_signal + 0.18f * (signal - pulse_signal);
 
-  //store the filtered signal in the history and keep track of how many samples have been collected
-  pulse_signal_history[history_write_index] = pulse_signal;
-  history_write_index = (history_write_index + 1) % HISTORY;
-  if (history_sample_count < HISTORY) {
-    history_sample_count = history_sample_count + 1;
-  }
+  //store the smoothed signal for the rolling average
+  average_history[average_write_index] = pulse_signal;
+  average_write_index = (average_write_index + 1) % AVERAGE_SAMPLES;
 
-  //size of the pulse, from the average of the pulse signal squared
-  pulse_signal_energy = pulse_signal_energy + 0.01f * (pulse_signal * pulse_signal - pulse_signal_energy);
+  //average the last 0.1 s: this removes fast noise and weakens the 4 Hz ripple,
+  //while the slower heartbeat keeps almost all of its size
+  float average_sum = 0;
+  for (int i = 0; i < AVERAGE_SAMPLES; i++) {
+    average_sum = average_sum + average_history[i];
+  }
+  averaged_pulse_signal = average_sum / AVERAGE_SAMPLES;
+
+  //store the averaged signal in the beat window and count the sample
+  beat_window[window_write_index] = averaged_pulse_signal;
+  window_write_index = (window_write_index + 1) % BEAT_WINDOW;
+  sample_number = sample_number + 1;
+  samples_since_gap = samples_since_gap + 1;
+
+  //size of the pulse, from the average of the averaged pulse signal squared
+  pulse_signal_energy = pulse_signal_energy + 0.01f * (averaged_pulse_signal * averaged_pulse_signal - pulse_signal_energy);
   amplitude = sqrtf(pulse_signal_energy);
 
   //check if the sensor is in contact with the skin, once the baseline has had 2 s to settle
-  contact = history_sample_count >= 200 && IR_baseline > CONTACT_LEVEL;
+  contact = sample_number >= 200 && IR_baseline > CONTACT_LEVEL;
 
-  //if there is no contact or the pulse signal is too small, the heart rate is not valid
-  if (!contact || amplitude < MIN_AMPLITUDE) {
-    valid = false;
-    stable_scans = 0;
+  //without contact there is no heart rate to hold
+  if (!contact) {
+    diagnostic_reason = 1;
+    forget_beats();
     return;
   }
 
-  samples_since_scan = samples_since_scan + 1;
+  //if no new gap was found for too long, the heart rate and the old gaps are out of date
+  if (samples_since_gap > HOLD_SAMPLES) {
+    forget_beats();
+  }
 
-  //check if a second has passed and enough samples have been collected to search for the period
-  if (samples_since_scan < SCAN_EVERY || history_sample_count < WINDOW + MAX_LAG) {
+  //while the wrist moves, the dips are not beats: hold the heart rate and measure
+  //the next gap only from a beat found after the movement
+  if (wrist_moving) {
+    diagnostic_reason = 8;
+    last_beat_sample = -1;
     return;
   }
-  samples_since_scan = 0;
 
-  //calculate how well the signal repeats for every possible period
-  float score[MAX_LAG + 2];
-  for (int lag = MIN_LAG - 1; lag <= MAX_LAG + 1; lag++) {
-    score[lag] = correlation(lag);
+  //a pulse that is too small cannot be measured, hold the heart rate
+  if (amplitude < MIN_AMPLITUDE) {
+    diagnostic_reason = 2;
+    return;
   }
 
-  //find the best score among the periods that are local peaks of the score
-  float best_peak = -1;
-  for (int lag = MIN_LAG; lag <= MAX_LAG; lag++) {
-    if (score[lag] > score[lag - 1] && score[lag] >= score[lag + 1] && score[lag] > best_peak) {
-      best_peak = score[lag];
-    }
-  }
+  //look for a beat
+  find_beat();
 
-  //take the shortest period nearly as good as the best, so a period of two beats loses
-  int lag = 0;
-  for (int candidate_lag = MIN_LAG; candidate_lag <= MAX_LAG; candidate_lag++) {
-    if (score[candidate_lag] > score[candidate_lag - 1] &&
-        score[candidate_lag] >= score[candidate_lag + 1] &&
-        score[candidate_lag] >= best_peak - TIE_MARGIN) {
-      lag = candidate_lag;
-      break;
-    }
-  }
-
-  //check if the period found can correspond to a valid heart rate
-  const bool period_usable = lag != 0 && score[lag] >= MIN_CORRELATION;
-
-  if (period_usable) {
-
-    //count the scans in a row that agree on the same period
-    if (last_lag != 0 && abs(lag - last_lag) <= LAG_TOLERANCE) {
-      stable_scans = stable_scans + 1;
-    } else {
-      stable_scans = 1;                      //a different period starts a new count
-    }
-    last_lag = lag;                          //stores the period for the next scan
-
-    //calculate the new heart rate from the period found: 100 samples/s * 60 s / lag
-    const float new_heart_rate = 6000.0f / lag;
-
-    int required_scans;
-
-    //slower heart rates require more scans because there are fewer pulses in the window
-    if (lag >= 100) {
-      required_scans = 3;
-    } else {
-      required_scans = 2;
-    }
-
-    //if the new heart rate is more than 25% different from a recently accepted value,
-    //require more scans before accepting it: a resting heart does not jump like that,
-    //but drift at twice the beat period does
-    if (scans_since_valid < MEMORY_SCANS &&
-        fabsf(new_heart_rate - bpm) > 0.25f * bpm) {
-      required_scans = 4;
-    }
-
-    //check if enough scans have agreed on the same heart rate
-    if (stable_scans >= required_scans) {
-
-      //if the previous heart rate is valid, use it to smooth the new reading
-      if (valid) {
-        bpm = 0.6f * bpm + 0.4f * new_heart_rate;
-      } else {
-        bpm = new_heart_rate;                //if no previous value is available, use the new heart rate
+  //before the first heart rate is shown, all stored gaps must agree within 10 bpm,
+  //otherwise the first value could be noise, and the 10 bpm rule would then keep it.
+  //if they do not agree, keep only the newest gap and collect again
+  if (!valid && gap_count >= MIN_GAPS) {
+    const float median_bpm = 6000.0f / median_gap();
+    bool gaps_agree = true;
+    for (int i = 0; i < gap_count; i++) {
+      if (fabsf(6000.0f / beat_gaps[i] - median_bpm) > MAX_JUMP_BPM) {
+        gaps_agree = false;
       }
-
-      valid = true;                          //the calculated heart rate is now valid
-      scans_since_valid = 0;                 //reset the number of scans since the last valid reading
-      return;
     }
-  } else {
-    stable_scans = 0;                        //the period was not usable, so the count of agreeing scans starts over
+    if (!gaps_agree) {
+      const int newest_gap = beat_gaps[(gap_write_index + GAP_COUNT - 1) % GAP_COUNT];
+      gap_write_index = 0;
+      gap_count = 0;
+      store_gap(newest_gap);
+    }
   }
 
-  //keep showing the last heart rate for a few scans, then mark it as not valid
-  scans_since_valid = scans_since_valid + 1;
-  if (scans_since_valid > HOLD_SCANS) {
-    valid = false;
+  //with enough gaps calculate the heart rate: 100 samples/s * 60 s / gap
+  if (gap_count >= MIN_GAPS) {
+    bpm = 6000.0f / median_gap();
+    valid = true;
+    diagnostic_reason = 7;
+  } else {
+    diagnostic_reason = 6;                   //beats found, but not enough gaps yet
   }
 }

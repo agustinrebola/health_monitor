@@ -3,6 +3,7 @@
 
 #include <Arduino.h>              //library for the Arduino types and millis
 #include <NimBLEDevice.h>         //library to use bluetooth low energy
+#include "HeartRate.h"           //pulse diagnostics sent separately from the snapshot
 
 /*
 one BLE service with one 20-byte notify characteristic, using NimBLE-Arduino.
@@ -24,7 +25,9 @@ class Bluetooth{
     bool phone_connected;                    //keeps track if a phone is connected
     uint32_t sequence_number;                //counts the packets sent
     NimBLECharacteristic* snapshot;          //the characteristic the phone reads
+    NimBLECharacteristic* diagnostics;       //signal quality measurements for troubleshooting
     ServerCallbacks callbacks;              //keeps track of when the phone connects or disconnects
+    int silent_checks;                       //checks in a row with no phone connected and no advertising
 
   public:
     Bluetooth();
@@ -42,6 +45,8 @@ class Bluetooth{
               bool ppg_present);
 
     bool is_connected();
+    void keep_advertising();
+    void send_diagnostics(const HeartRate& heart);
 };
 
 #endif

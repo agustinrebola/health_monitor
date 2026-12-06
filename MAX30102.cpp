@@ -2,7 +2,7 @@
 
 #define MAX30102_ADDR 0x57                   //fixed I2C address
 
-static const uint8_t LED_CURRENT = 0x2C;          //44 = 8.8 mA per LED, best wrist result in testing
+static const uint8_t LED_CURRENT = 0xC8;          //200 = 40 mA per LED: more light makes the pulse stand out from the sensor noise
 
 //start with zeros until init and the first read
 MAX30102::MAX30102() {
@@ -57,7 +57,7 @@ bool MAX30102::init() {
                    write_register(0x05, 0) &&               //FIFO overflow counter
                    write_register(0x06, 0) &&               //FIFO read pointer
                    write_register(0x08, 0x00) &&            //no averaging, no rollover
-                   write_register(0x0A, 0x27) &&            //100 samples/s, 411 us pulse, 18-bit
+                   write_register(0x0A, 0x67) &&            //16384 nA range so the brighter LED does not saturate, 100 samples/s, 411 us pulse, 18-bit
                    write_register(0x0C, LED_CURRENT) &&     //red LED
                    write_register(0x0D, LED_CURRENT) &&     //IR LED
                    write_register(0x09, 0x03);              //SpO2 mode: red + IR

@@ -1,16 +1,18 @@
 #include "Steps.h"                //class declaration
-#include <math.h>                 //library for sqrtf, fabsf, fminf, fmaxf
+#include <math.h>                 //library for sqrtf and fabsf
 
-//limits used to decide how big a peak must be to be a step
-static const float MIN_THRESHOLD = 0.035f;        //smallest peak that can be a step, in g
-static const float THRESHOLD_GAIN = 1.7f;         //threshold is this many times the activity level
-static const float MAX_NOISE = 0.06f;             //cap on the activity level
+//settings used to search for the stride, one stride is two steps
+static const int WINDOW = 300;                    //samples compared each time, 3 s
+static const int MIN_LAG = 80;                    //shortest stride, 0.8 s = 150 steps per minute, so one step is not taken for a stride
+static const int MAX_LAG = 220;                   //longest stride, 2.2 s = 55 steps per minute
+static const int SCAN_EVERY = 100;                //search for the stride once per second
+static const float DOUBLE_MARGIN = 0.1f;          //a lag twice as long that scores nearly as well is the real stride
 
-//limits used to decide if the peaks have the rhythm of walking
-static const uint32_t MIN_INTERVAL_MS = 320;      //faster than this is not a step
-static const uint32_t MAX_INTERVAL_MS = 1100;     //slower than this breaks the walk
-static const uint32_t WALK_TIMEOUT_MS = 1500;     //no step for this long ends walking
-static const float CONSISTENCY = 0.35f;           //intervals must agree within this fraction
+//limits used to decide if the arm swing is walking
+static const float MIN_CORRELATION = 0.15f;       //how well the arm movement must repeat
+static const float MIN_ROTATION_DPS = 25.0f;      //walking swings the wrist, taps on a table barely turn it (10-17)
+static const float LAG_TOLERANCE = 0.15f;         //two searches agree if their strides are within 15%
+static const int MAX_HELD_SECONDS = 3;            //steps of uncertain seconds are kept this long, waiting for walking to be confirmed
 
 //start from a clean state
 Steps::Steps() {
@@ -20,123 +22,183 @@ Steps::Steps() {
 //resets the count and all the variables used to detect steps
 void Steps::reset() {
 
-  //clear the count and the timing
+  //clear the stored acceleration
+  for (int i = 0; i < HISTORY; i++) {
+    ax_history[i] = 0;
+    ay_history[i] = 0;
+    az_history[i] = 0;
+  }
+  history_write_index = 0;
+  history_sample_count = 0;
+
+  //clear the variables used to decide if the arm is swinging like walking
+  samples_since_scan = 0;
+  rotation_sum = 0;
+  last_lag = 0;
+  step_credit = 0;
+  held_steps = 0;
+  held_seconds = 0;
+
+  //clear the results
   count = 0;
-  last_peak_ms = 0;
-  last_motion_ms = 0;
-  previous_interval_ms = 0;
-  candidate_count = 0;
-
-  //set the initial value of the filters
-  gravity_baseline = 1.0f;                   //gravity is about 1 g, so the baseline starts there
-  filtered_acceleration = 0;
-  previous_filtered_acceleration = 0;
-  older_filtered_acceleration = 0;
-  noise_level = 0.012f;                      //small first guess of the activity level
-  threshold = MIN_THRESHOLD;
-
-  //not walking at the start
   walking = false;
   cadence = 0;
 }
 
 /*
-processes one accelerometer sample:
-removes gravity, finds peaks above an adaptive threshold,
-and only counts them once three peaks in a row have a steady rhythm
+compares the last 3 s of acceleration with the same movement shifted back by lag
+samples, on all three axes together. 1.0 means the arm repeats the movement exactly
+after lag samples, 0 means there is no relation. at the wrist the arm swing repeats
+once per stride, so the best lag is the time of two steps
 */
-void Steps::update(float ax, float ay, float az, uint32_t current_time_ms) {
+float Steps::correlation(int lag) {
+  const float* axes[3] = {ax_history, ay_history, az_history};
 
-  //total acceleration, about 1 g at rest because of gravity
-  const float acceleration_magnitude = sqrtf(ax * ax + ay * ay + az * az);
+  //sums used to calculate the correlation, added up over the three axes
+  float sum_xy = 0;
+  float sum_xx = 0;
+  float sum_yy = 0;
 
-  //remove gravity with a slow average, then smooth what is left
-  gravity_baseline = gravity_baseline + 0.005f * (acceleration_magnitude - gravity_baseline);
-  filtered_acceleration = filtered_acceleration + 0.30f * ((acceleration_magnitude - gravity_baseline) - filtered_acceleration);
+  for (int axis = 0; axis < 3; axis++) {
+    const float* history = axes[axis];
 
-  //calculate the threshold from how much the arm has been moving recently
-  noise_level = noise_level + 0.001f * (fabsf(filtered_acceleration) - noise_level);
-  noise_level = fminf(noise_level, MAX_NOISE);                              //the activity level can not go above the cap
-  threshold = fmaxf(MIN_THRESHOLD, noise_level * THRESHOLD_GAIN);           //the threshold can not go below the minimum
+    //averages of the newer window and of the window lag samples earlier
+    float newer_sum = 0;
+    float older_sum = 0;
+    for (int i = 0; i < WINDOW; i++) {
+      int newer_index = history_write_index - 1 - i;
+      if (newer_index < 0) {
+        newer_index = newer_index + HISTORY;
+      }
+      int older_index = newer_index - lag;
+      if (older_index < 0) {
+        older_index = older_index + HISTORY;
+      }
+      newer_sum = newer_sum + history[newer_index];
+      older_sum = older_sum + history[older_index];
+    }
+    const float newer_mean = newer_sum / WINDOW;
+    const float older_mean = older_sum / WINDOW;
 
-  //a peak is where the previous sample was rising and is now no longer rising
-  const bool peak_found =
-      previous_filtered_acceleration > older_filtered_acceleration &&
-      previous_filtered_acceleration >= filtered_acceleration &&
-      previous_filtered_acceleration > threshold;
-
-  //stores the previous values for the next sample
-  older_filtered_acceleration = previous_filtered_acceleration;
-  previous_filtered_acceleration = filtered_acceleration;
-
-  //stop walking if there was no consistent step for a while
-  if (walking && current_time_ms - last_motion_ms > WALK_TIMEOUT_MS) {
-    walking = false;
-    candidate_count = 0;
-    last_peak_ms = 0;
-    previous_interval_ms = 0;
-    cadence = 0;
+    //how much both windows vary together, and how much each one varies
+    for (int i = 0; i < WINDOW; i++) {
+      int newer_index = history_write_index - 1 - i;
+      if (newer_index < 0) {
+        newer_index = newer_index + HISTORY;
+      }
+      int older_index = newer_index - lag;
+      if (older_index < 0) {
+        older_index = older_index + HISTORY;
+      }
+      const float newer = history[newer_index] - newer_mean;
+      const float older = history[older_index] - older_mean;
+      sum_xy = sum_xy + newer * older;
+      sum_xx = sum_xx + newer * newer;
+      sum_yy = sum_yy + older * older;
+    }
   }
 
-  //nothing more to do between peaks
-  if (!peak_found) {
+  //a window that does not move has nothing to compare
+  if (sum_xx <= 0 || sum_yy <= 0) {
+    return 0;
+  }
+  return sum_xy / sqrtf(sum_xx * sum_yy);
+}
+
+/*
+processes one IMU sample, 100 times per second:
+stores the acceleration, and once per second searches for the stride.
+if the arm swing repeats, the wrist is turning and the stride agrees with the
+previous search, the second counts as walking and two steps per stride are added
+*/
+void Steps::update(float ax,
+                   float ay,
+                   float az,
+                   float gx,
+                   float gy,
+                   float gz) {
+
+  //store the acceleration of each axis and keep track of how many samples were collected
+  ax_history[history_write_index] = ax;
+  ay_history[history_write_index] = ay;
+  az_history[history_write_index] = az;
+  history_write_index = (history_write_index + 1) % HISTORY;
+  if (history_sample_count < HISTORY) {
+    history_sample_count = history_sample_count + 1;
+  }
+
+  //add up how fast the wrist turns, to calculate the average over the second
+  rotation_sum = rotation_sum + sqrtf(gx * gx + gy * gy + gz * gz);
+  samples_since_scan = samples_since_scan + 1;
+
+  //check if a second has passed and enough samples have been collected to search for the stride
+  if (samples_since_scan < SCAN_EVERY) {
+    return;
+  }
+  const float rotation_average = rotation_sum / samples_since_scan;
+  samples_since_scan = 0;
+  rotation_sum = 0;
+  if (history_sample_count < HISTORY) {
     return;
   }
 
-  //the first peak only sets the timing reference
-  if (last_peak_ms == 0) {
-    last_peak_ms = current_time_ms;
-    candidate_count = 1;
-    return;
+  //find the stride where the arm movement repeats best
+  float best_correlation = -1;
+  int lag = 0;
+  for (int candidate_lag = MIN_LAG; candidate_lag <= MAX_LAG; candidate_lag++) {
+    const float score = correlation(candidate_lag);
+    if (score > best_correlation) {
+      best_correlation = score;
+      lag = candidate_lag;
+    }
   }
 
-  //calculates how much time has passed since the last accepted peak
-  const uint32_t interval_ms = current_time_ms - last_peak_ms;
-
-  //too soon, it is part of the same step, so it is ignored and the reference stays the same
-  if (interval_ms < MIN_INTERVAL_MS) {
-    return;
+  //one step repeats part of the arm movement too: if twice the lag repeats nearly as well,
+  //the lag found was one step, and the stride is twice as long
+  if (lag * 2 <= MAX_LAG) {
+    const float double_correlation = correlation(lag * 2);
+    if (double_correlation >= best_correlation - DOUBLE_MARGIN) {
+      lag = lag * 2;
+      best_correlation = double_correlation;
+    }
   }
 
-  //too long, the rhythm is broken, so this peak starts a new candidate sequence
-  if (interval_ms > MAX_INTERVAL_MS) {
-    walking = false;
-    candidate_count = 1;
-    previous_interval_ms = 0;
-    last_peak_ms = current_time_ms;
-    return;
-  }
+  //check if the stride agrees with the one found by the previous search
+  const bool stride_agrees =
+      last_lag != 0 &&
+      fabsf((float)(lag - last_lag)) <= LAG_TOLERANCE * last_lag;
+  last_lag = lag;                                    //stores the stride for the next search
 
-  //check if the interval is similar to the previous one
-  const bool interval_consistent =
-      previous_interval_ms == 0 ||
-      fabsf((float)interval_ms - (float)previous_interval_ms) <= CONSISTENCY * previous_interval_ms;
+  //walking: the movement repeats, the wrist is swinging and the stride is steady
+  walking = best_correlation >= MIN_CORRELATION &&
+            rotation_average >= MIN_ROTATION_DPS &&
+            stride_agrees;
 
-  last_peak_ms = current_time_ms;                   //this peak is the new timing reference
-
-  //if the rhythm is not consistent, start a new candidate sequence
-  if (!interval_consistent) {
-    walking = false;
-    candidate_count = 1;
-    previous_interval_ms = 0;
-    return;
-  }
-
-  //store the consistent interval and calculate the number of steps per minute
-  previous_interval_ms = interval_ms;
-  last_motion_ms = current_time_ms;
-  cadence = 60000.0f / interval_ms;                 //one step per interval, per minute
-
-  //three consistent peaks confirm walking, credit them together
+  //if this second is not walking, no steps are added now
   if (!walking) {
-    candidate_count = candidate_count + 1;
-    if (candidate_count >= 3) {
-      walking = true;
-      count = count + candidate_count;
+    cadence = 0;
+
+    //the wrist is swinging but the rhythm was not clear: hold this second's steps,
+    //they are added if walking is confirmed within 3 s, a single uneven step should not lose them
+    if (rotation_average >= MIN_ROTATION_DPS && held_seconds < MAX_HELD_SECONDS) {
+      held_steps = held_steps + 200.0f / lag;
+      held_seconds = held_seconds + 1;
+    } else {
+      held_steps = 0;                                //no swinging, or held too long: it was not walking
+      held_seconds = 0;
     }
     return;
   }
 
-  //already walking: every consistent peak is one step
-  count = count + 1;
+  //two steps per stride: steps per minute = 2 * 100 samples/s * 60 s / lag
+  cadence = 12000.0f / lag;
+
+  //add the steps of this second and of the held seconds, keeping the part below one step for the next second
+  step_credit = step_credit + 200.0f / lag + held_steps;
+  held_steps = 0;
+  held_seconds = 0;
+  while (step_credit >= 1.0f) {
+    count = count + 1;
+    step_credit = step_credit - 1.0f;
+  }
 }

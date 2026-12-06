@@ -1,7 +1,8 @@
 import Foundation                 //library for Data, Date and UUID
 
-//bluetooth IDs, must match SERVICE_UUID and SNAPSHOT_UUID in the firmware
+//bluetooth IDs, must match SERVICE_UUID, SNAPSHOT_UUID and DIAGNOSTIC_UUID in the firmware
 enum WatchProtocol {
+  static let diagnostics = UUID(uuidString: "f0a1c003-0cb6-4f90-9c6c-4af42ca31f01")!
   static let service = UUID(uuidString: "f0a1c001-0cb6-4f90-9c6c-4af42ca31f01")!
   static let snapshot = UUID(uuidString: "f0a1c002-0cb6-4f90-9c6c-4af42ca31f01")!
 }
