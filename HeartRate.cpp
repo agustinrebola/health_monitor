@@ -1,5 +1,5 @@
-#include "HeartRate.h"            //class declaration
-#include <math.h>                 //library for sqrtf and fabsf
+#include "HeartRate.h"            
+#include <math.h>                 
 
 //limits used to decide if the sensor is on the skin and if there is a pulse
 static const float CONTACT_LEVEL = 5000.0f;       //minimum IR level to consider the sensor in contact with the skin, uncovered is ~1000

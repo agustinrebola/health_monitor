@@ -1,5 +1,5 @@
-#include "SpO2.h"                 //class declaration
-#include <math.h>                 //library for sqrtf
+#include "SpO2.h"                 
+#include <math.h>                 
 
 //settings used to decide when to estimate and which ratios to accept
 static const int WARMUP = 400;                    //4 s for the filters to settle
@@ -11,7 +11,7 @@ static const float MAX_RATIO = 1.4f;              //above this (under 71%) it is
 static const int SETTLE_AFTER_MOTION = 300;       //3 s after a movement for the pulse sizes to forget it
 static const int HOLD_SAMPLES = 1000;             //without a new estimate, keep the last one for 10 s
 
-//start from a clean state
+//restart and wipe
 SpO2::SpO2() {
   reset();
 }
@@ -19,14 +19,14 @@ SpO2::SpO2() {
 //resets the variables, used at start, when a reading clips and when the pulse sensor overflowed
 void SpO2::reset() {
 
-  //set the initial value of the red filters
+  //set the initial red filter values
   red_baseline = 0;
   red_drift_filter1 = 0;
   red_drift_filter2 = 0;
   red_pulse_signal = 0;
   red_pulse_energy = 0;
 
-  //set the initial value of the IR filters
+  //set the initial IR filter values
   IR_baseline = 0;
   IR_drift_filter1 = 0;
   IR_drift_filter2 = 0;
@@ -53,7 +53,7 @@ void SpO2::reset() {
 /*
 same filters as HeartRate: remove the baseline, remove slow changes twice, smooth,
 then the 0.1 s rolling average.
-both colours go through identical filters, so the filters cancel out in the ratio.
+both colors go through identical filters, so the filters cancel out in the ratio.
 the variables are passed by reference so the same function works for red and for IR
 */
 void SpO2::filter(float signal,
@@ -105,13 +105,13 @@ void SpO2::update(uint32_t red,
                   bool pulse_valid,
                   bool wrist_moving) {
 
-  //if either colour is empty or saturated, start over
+  //if either color is empty or saturated, start over
   if (red == 0 || ir == 0 || red >= 0x3FFF0 || ir >= 0x3FFF0) {
     reset();
     return;
   }
 
-  //filter each colour with its own variables
+  //filter each color with its own variables
   filter(
     (float)red,
     red_baseline,
@@ -129,7 +129,7 @@ void SpO2::update(uint32_t red,
     IR_pulse_energy,
     IR_average_history);
 
-  //both colours stored their sample at the same position, move to the next one
+  //both colors store their sample at the same position, move to the next one
   average_write_index = (average_write_index + 1) % AVERAGE_SAMPLES;
 
   //count samples until the warmup is done
