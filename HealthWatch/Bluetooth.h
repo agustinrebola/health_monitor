@@ -1,9 +1,9 @@
 #ifndef BLUETOOTH_H
 #define BLUETOOTH_H
 
-#include <Arduino.h>              //library for the Arduino types and millis
-#include <NimBLEDevice.h>         //library to use bluetooth low energy
-#include "HeartRate.h"           //pulse diagnostics sent separately from the snapshot
+#include <Arduino.h>            
+#include <NimBLEDevice.h>     
+#include "HeartRate.h"           
 
 /*
 one BLE service with one 20-byte notify characteristic, using NimBLE-Arduino.
