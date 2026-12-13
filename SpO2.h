@@ -4,8 +4,8 @@
 #include <stdint.h>               //library for the fixed size integer types
 
 /*
-blood oxygen sensor gets the value from difference between IR reading
-and red reading
+blood oxygen from how much the pulse shows in red light compared with IR.
+uses a textbook formula, not calibrated for this sensor: an estimate only
 */
 class SpO2{
   private:
